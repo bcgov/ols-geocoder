@@ -293,6 +293,25 @@ public class TestDataSource implements GeocoderDataSource {
 						gf.createPoint(new Coordinate(2, 2)), "Suite 419 Sayward Building", 2001, 101, "028726015", "419"
 				}));
 
+		combinedSitesPost.put(4004, new FlexObj(combinedSitesPostSchema,
+				new Object[] {4004, "00000000-0000-0000-0000-000000004004", null, null, null,
+						"parcelPoint", null, null, "medium", "A", LocalDate.of(2015,1,1), null, gf.createPoint(new Coordinate(1, 1)), "CAP", true, null,
+						"medium", 4001, null, "A", null,
+						gf.createPoint(new Coordinate(1, 1)), "4001 Douglas Street", 2001, 101, "007051981 | 111111111 | 007051981", "BCA"
+				}));
+		combinedSitesPost.put(4005, new FlexObj(combinedSitesPostSchema,
+				new Object[] {4005, "00000000-0000-0000-0000-000000004005", null, null, null,
+						"parcelPoint", null, null, "medium", "A", LocalDate.of(2015,1,1), null, gf.createPoint(new Coordinate(2, 2)), "CAP", true, null,
+						"medium", 4002, null, "A", null,
+						gf.createPoint(new Coordinate(2, 2)), "4002 Douglas Street", 2001, 101, "007051981", "BCA"
+				}));
+		combinedSitesPost.put(4006, new FlexObj(combinedSitesPostSchema,
+				new Object[] {4006, "00000000-0000-0000-0000-000000004006", null, null, null,
+						"parcelPoint", null, null, "medium", "A", LocalDate.of(2015,1,1), null, gf.createPoint(new Coordinate(2, 2)), null, false, null,
+						"medium", null, null, "A", null,
+						null, null, 2001, 101, "007051981", "BCA"
+				}));
+
 		streetSegmentsPost.put(2001, new FlexObj(streetSegmentsPostSchema,
 				new Object[] {2001, 4001, 4001, 4002, 4002, "E", "O", 101, 101, 1, 1, 1, 1, "local", "N", "B", "n", 1001, 1002,
 						gf.createLineString(new Coordinate[]

@@ -5,6 +5,10 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
+import java.util.Arrays;
+import java.util.Set;
+import java.util.stream.Collectors;
+
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -85,6 +89,31 @@ class ParcelControllerTest {
 		assertEquals("028726014", address.getPid());
 		assertNull(geocoder.getDatastore().getSiteByPid("999999999",
 				ca.bc.gov.ols.geocoder.data.enumTypes.LocationDescriptor.ANY, 0));
+	}
+
+	@Test
+	void returnsAllAddressesForEachPidWithoutDuplicatingRepeatedSitePids() {
+		OlsResponse response = controller.getAddresses(
+				"bad, 007051981, 111111111, 123456789", params, bindingResult);
+		SiteAddress[] addresses = assertInstanceOf(SiteAddress[].class, response.getResponseObj());
+
+		assertEquals(5, addresses.length);
+		assertEquals("bad", addresses[0].getPid());
+		assertNotNull(addresses[0].getError());
+		Set<Integer> civicNumbers = Arrays.stream(addresses)
+				.filter(address -> "007051981".equals(address.getPid()))
+				.peek(address -> assertNull(address.getError()))
+				.map(SiteAddress::getCivicNumber)
+				.collect(Collectors.toSet());
+		assertEquals(Set.of(4001, 4002), civicNumbers);
+		assertEquals(2, Arrays.stream(addresses)
+				.filter(address -> "007051981".equals(address.getPid())).count());
+		assertEquals("111111111", addresses[3].getPid());
+		assertEquals(4001, addresses[3].getCivicNumber());
+		assertEquals("123456789", addresses[4].getPid());
+		assertNotNull(addresses[4].getError());
+		assertEquals(0, geocoder.getDatastore().getSitesByPid("999999999",
+				ca.bc.gov.ols.geocoder.data.enumTypes.LocationDescriptor.ANY, 0).size());
 	}
 
 	@Test

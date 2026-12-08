@@ -210,7 +210,7 @@ public class GeocoderDataStore {
 	
 	/* Used for looking up sites by UUID */
 	private Map<UUID, ISite> sitesByUuid;
-	private Map<String, ISite> sitesByPid;
+	private Map<String, List<ISite>> sitesByPid;
 	
 	/* Used for looking up segments by segmentId */
 	TIntObjectHashMap<StreetSegment> streetSegmentIdMap;
@@ -678,7 +678,7 @@ public class GeocoderDataStore {
 	private TIntObjectHashMap<List<AccessPoint>> buildAccessPointAndSiteMaps(WordMapBuilder wordMapBuilder,
 			TIntObjectHashMap<ISite> siteIdMap) {
 		sitesByUuid = new THashMap<UUID, ISite>();
-		sitesByPid = new HashMap<String, ISite>();
+		sitesByPid = new HashMap<String, List<ISite>>();
 		TIntObjectHashMap<List<AccessPoint>> apMap = new TIntObjectHashMap<List<AccessPoint>>();
 		
 		RowReader rr = dataSource.getCombinedSitesPost();
@@ -721,7 +721,11 @@ public class GeocoderDataStore {
 			if(pids != null) {
 				for(String pid : pids.split("\\|")) {
 					String normalizedPid = pid.trim();
-					if(!normalizedPid.isEmpty()) sitesByPid.put(normalizedPid, site);
+					if(!normalizedPid.isEmpty()) {
+						List<ISite> sites = sitesByPid.computeIfAbsent(normalizedPid,
+								key -> new ArrayList<ISite>());
+						if(!sites.contains(site)) sites.add(site);
+					}
 				}
 			}
 			
@@ -1702,7 +1706,25 @@ public class GeocoderDataStore {
 		if(!featureSet.contains(GeocoderFeature.REVERSE_GEOCODE)) {
 			throw new FeatureNotSupportedException(GeocoderFeature.REVERSE_GEOCODE);
 		}
-		ISite site = sitesByPid.get(pid);
+		return siteAddressByPid(pid, getRawSiteByPid(pid), ld, setBack);
+	}
+
+	public List<SiteAddress> getSitesByPid(String pid, LocationDescriptor ld, int setBack) {
+		if(!featureSet.contains(GeocoderFeature.REVERSE_GEOCODE)) {
+			throw new FeatureNotSupportedException(GeocoderFeature.REVERSE_GEOCODE);
+		}
+		List<SiteAddress> addresses = new ArrayList<SiteAddress>();
+		List<ISite> sites = sitesByPid.get(pid);
+		if(sites != null) {
+			for(ISite site : sites) {
+				SiteAddress address = siteAddressByPid(pid, site, ld, setBack);
+				if(address != null) addresses.add(address);
+			}
+		}
+		return addresses;
+	}
+
+	private SiteAddress siteAddressByPid(String pid, ISite site, LocationDescriptor ld, int setBack) {
 		if(site == null || site.getPrimaryAccessPoint() == null) {
 			return null;
 		}
@@ -1721,7 +1743,8 @@ public class GeocoderDataStore {
 	}
 
 	public ISite getRawSiteByPid(String pid) {
-		return sitesByPid.get(pid);
+		List<ISite> sites = sitesByPid.get(pid);
+		return sites == null || sites.isEmpty() ? null : sites.get(sites.size() - 1);
 	}
 
 	public boolean hasPids(GeocodeMatch match) {
