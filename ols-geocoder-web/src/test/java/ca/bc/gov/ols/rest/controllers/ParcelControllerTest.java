@@ -5,7 +5,10 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
+import java.lang.reflect.Field;
 import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -18,6 +21,7 @@ import ca.bc.gov.ols.geocoder.GeocoderFactory;
 import ca.bc.gov.ols.geocoder.IGeocoder;
 import ca.bc.gov.ols.geocoder.api.SharedParameters;
 import ca.bc.gov.ols.geocoder.api.data.SiteAddress;
+import ca.bc.gov.ols.geocoder.data.ISite;
 import ca.bc.gov.ols.geocoder.rest.OlsResponse;
 import ca.bc.gov.ols.geocoder.rest.PidsResponse;
 import ca.bc.gov.ols.geocoder.rest.controllers.ParcelController;
@@ -93,6 +97,11 @@ class ParcelControllerTest {
 
 	@Test
 	void returnsAllAddressesForEachPidWithoutDuplicatingRepeatedSitePids() {
+		ISite firstSite = geocoder.getDatastore().getRawSiteByPid("028726014");
+		ISite secondSite = geocoder.getDatastore().getRawSiteByPid("028726015");
+		setSitesByPid("007051981", Arrays.asList(null, firstSite, secondSite));
+		setSitesByPid("111111111", List.of(firstSite));
+
 		OlsResponse response = controller.getAddresses(
 				"bad, 007051981, 111111111, 123456789", params, bindingResult);
 		SiteAddress[] addresses = assertInstanceOf(SiteAddress[].class, response.getResponseObj());
@@ -100,20 +109,31 @@ class ParcelControllerTest {
 		assertEquals(5, addresses.length);
 		assertEquals("bad", addresses[0].getPid());
 		assertNotNull(addresses[0].getError());
-		Set<Integer> civicNumbers = Arrays.stream(addresses)
+		Set<String> siteIds = Arrays.stream(addresses)
 				.filter(address -> "007051981".equals(address.getPid()))
 				.peek(address -> assertNull(address.getError()))
-				.map(SiteAddress::getCivicNumber)
+				.map(SiteAddress::getSiteID)
 				.collect(Collectors.toSet());
-		assertEquals(Set.of(4001, 4002), civicNumbers);
+		assertEquals(Set.of(firstSite.getUuid().toString(), secondSite.getUuid().toString()), siteIds);
 		assertEquals(2, Arrays.stream(addresses)
 				.filter(address -> "007051981".equals(address.getPid())).count());
 		assertEquals("111111111", addresses[3].getPid());
-		assertEquals(4001, addresses[3].getCivicNumber());
+		assertEquals(firstSite.getUuid().toString(), addresses[3].getSiteID());
 		assertEquals("123456789", addresses[4].getPid());
 		assertNotNull(addresses[4].getError());
 		assertEquals(0, geocoder.getDatastore().getSitesByPid("999999999",
 				ca.bc.gov.ols.geocoder.data.enumTypes.LocationDescriptor.ANY, 0).size());
+	}
+
+	@SuppressWarnings("unchecked")
+	private void setSitesByPid(String pid, List<ISite> sites) {
+		try {
+			Field field = geocoder.getDatastore().getClass().getDeclaredField("sitesByPid");
+			field.setAccessible(true);
+			((Map<String, List<ISite>>)field.get(geocoder.getDatastore())).put(pid, sites);
+		} catch(ReflectiveOperationException e) {
+			throw new AssertionError("Unable to set PID lookup test data", e);
+		}
 	}
 
 	@Test
