@@ -117,7 +117,6 @@ import ca.bc.gov.ols.util.ArraySet;
 import gnu.trove.iterator.TIntObjectIterator;
 import gnu.trove.map.hash.THashMap;
 import gnu.trove.map.hash.TIntObjectHashMap;
-import gnu.trove.procedure.TObjectProcedure;
 import gnu.trove.set.hash.THashSet;
 
 /**
@@ -140,7 +139,7 @@ public class GeocoderDataStore {
 	private static final int NUM_EXPECTED_ADDRESSES = 10000;
 
 	private GeocoderDataSource dataSource;
-	private SystemStatus status;
+	private final SystemStatus status;
 	
 	/* This is the global geometry factory, all geometries are created using it */
 	private static GeometryFactory geometryFactory;
@@ -182,8 +181,6 @@ public class GeocoderDataStore {
 	
 	/* used to lookup occupants by keywords */
 	private TagIndex<IOccupant> occupantKeywordIndex;
-	
-	private Map<String, BusinessCategory> businessCategories;
 	
 	private ExactMatchLookup exactMatchLookup;
 	
@@ -354,14 +351,11 @@ public class GeocoderDataStore {
 		streetNameTrie = buildStreetNameTrie(wordMapBuilder, accessPointMap, intersectionIdMap, electoralAreaById);
 
 		// add all the sites to the exactMatchLookup
-		siteIdMap.forEachValue(new TObjectProcedure<ISite>() {
-			@Override
-			public boolean execute(ISite site) {
-				AddressMatch match = new AddressMatch(new SiteAddress(site, null), MatchPrecision.SITE, 
-						getConfig().getMatchPrecisionPoints(MatchPrecision.SITE));
-				exactMatchLookup.add(match);
-				return true;
-			}
+		siteIdMap.forEachValue(site -> {
+			AddressMatch match = new AddressMatch(new SiteAddress(site, null), MatchPrecision.SITE,
+					getConfig().getMatchPrecisionPoints(MatchPrecision.SITE));
+			exactMatchLookup.add(match);
+			return true;
 		});
 		
 		// clean up and build the exactMatchLookup
@@ -393,9 +387,9 @@ public class GeocoderDataStore {
 			}
 		}
 		// we're done with this map let's free it up
-		intersectionIdMap = null;
+		intersectionIdMap = null; // NOSONAR: release the large map before loading the remaining indexes.
 
-		businessCategories = buildBusinessCategories();
+		Map<String, BusinessCategory> businessCategories = buildBusinessCategories();
 		occupantKeywordIndex = new TagIndex<IOccupant>();
 		// this also builds the name index, which we need for forward geocoding
 		occupantsByUuid = buildOccupantMap(wordMapBuilder, businessCategories, siteIdMap);
@@ -433,9 +427,9 @@ public class GeocoderDataStore {
 		}
 		
 		wordMap = new TrieWordMap(wordMapBuilder.getWordMap());
-		wordMapBuilder = null;
+		wordMapBuilder = null; // NOSONAR: release the builder and its temporary maps before returning.
 		dateMap = null;
-		siteIdMap = null;
+		siteIdMap = null; // NOSONAR: release the large site map before returning.
 		
 		long elapsedTime = System.currentTimeMillis() - startTime;
 		logger.info("Finished loading GeocoderDataStore data structure ({} secs).",
@@ -878,11 +872,7 @@ public class GeocoderDataStore {
 		if(date == null) {
 			return null;
 		}
-		LocalDate normDate = dateMap.get(date);
-		if(normDate == null) {
-			dateMap.put(date,date);
-		} 
-		return normDate;
+		return dateMap.computeIfAbsent(date, key -> key);
 	}
 
 	// build a map from streetName Ids to a list of StreetSegments with that StreetName
@@ -918,8 +908,8 @@ public class GeocoderDataStore {
 			int localityRight = rr.getInt("right_locality_id");
 			int eaLeft = rr.getInt("left_electoral_area_id");
 			int eaRight = rr.getInt("right_electoral_area_id");
-			float numLanesLeft = rr.getInt("num_lanes_left");
-			float numLanesRight = rr.getInt("num_lanes_right");
+			float numLanesLeft = (float)rr.getInt("num_lanes_left");
+			float numLanesRight = (float)rr.getInt("num_lanes_right");
 			RoadClass roadClass = RoadClass.convert(rr.getString("road_class"));
 			LaneRestriction laneRestriction = LaneRestriction.convert(
 					rr.getString("lane_restriction"));
@@ -994,10 +984,9 @@ public class GeocoderDataStore {
 			List<AccessPoint> aps = accessPointMap.get(segmentId);
 			if(aps != null) {
 				for(AccessPoint ap : aps) {
-					if(ap instanceof NonCivicAccessPoint) {
-						((NonCivicAccessPoint)ap).setStreetSegment(segment);
-					} else if(ap instanceof CivicAccessPoint) {
-						CivicAccessPoint cap = (CivicAccessPoint) ap;
+					if(ap instanceof NonCivicAccessPoint nonCivicAccessPoint) {
+						nonCivicAccessPoint.setStreetSegment(segment);
+					} else if(ap instanceof CivicAccessPoint cap) {
 						if((rightFace == null || !rightFace.contains(cap.getCivicNumber())) 
 								&& (leftFace == null || !leftFace.contains(cap.getCivicNumber()))) {
 							logger.warn("CAP out of segment ranges: siteId:" + cap.getSite().getId() + " address: " + cap.getCivicNumber() 
@@ -1213,12 +1202,7 @@ public class GeocoderDataStore {
 		for(StreetIntersection intersection : intersectionIdMap.valueCollection()) {
 			Set<StreetName> names = intersection.getPrimaryStreetNames();
 			List<StreetName> orderedNames = new ArrayList<StreetName>(names);
-			orderedNames.sort(new Comparator<StreetName>() {
-				@Override
-				public int compare(StreetName sn1, StreetName sn2) {
-                	return sn1.toString().compareTo(sn2.toString());
-				}
-			});
+			orderedNames.sort(Comparator.comparing(StreetName::toString));
 			//int removed = 0;
 			//int removeable = 0;
 			for(int nameIdx = orderedNames.size()-1; nameIdx >= 0; nameIdx--) {
@@ -1265,7 +1249,7 @@ public class GeocoderDataStore {
 			sn.trimToSize();
 		}
 		// done with this so release the memory
-		streetNameIdMap = null;
+		streetNameIdMap = null; // NOSONAR: release the temporary map before returning.
 		
 		// loop over the name body string -> NameBody object map
 		// int nameBodyCount = 0;
@@ -1332,9 +1316,9 @@ public class GeocoderDataStore {
 			nameBody.trimToSize();
 		}
 		// done with these so free the memory
-		streetNameToIdMap = null;
-		primaryNameIdToIntersectionsMap = null;
-		nameIdToIntersectionsMap = null;
+		streetNameToIdMap = null; // NOSONAR: release temporary maps before returning.
+		primaryNameIdToIntersectionsMap = null; // NOSONAR: release temporary maps before returning.
+		nameIdToIntersectionsMap = null; // NOSONAR: release temporary maps before returning.
 		
 		// return nameBodyMap;
 		// build a trie using the map
