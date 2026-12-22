@@ -36,6 +36,8 @@ import ca.bc.gov.ols.geocoder.config.GeocoderConfig;
 import ca.bc.gov.ols.geocoder.data.enumTypes.MatchPrecision;
 import ca.bc.gov.ols.geocoder.test.TestCase;
 
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
 /**
  * Validates the scoring parameters against a set of rules built up over time as examples of less
  * than ideal scoring results are identified and dealt with. Uses the default values set in
@@ -56,13 +58,15 @@ public class ScoringValidationTest extends TestCase {
 		
 		// Example: "1 Clipper Ave Nanaimo" should match to STREET: Clipper Dr before LOCALITY:
 		// Nanaimo
-		// Rule: matchPrecision.STREET - STREET_TYPE.notMatched - CIVIC_NUMBER.notInAnyBlock >
-		// matchPrecisison.Locality - STREET_NAME.notMatched
-		assertGreater(config.getMatchPrecisionPoints(MatchPrecision.STREET)
+		// Rule: matchPrecision.STREET - STREET_NAME.spelledWrong - CIVIC_NUMBER.notInAnyBlock >
+		// matchPrecision.LOCALITY - STREET_NAME.notMatched
+		double streetMatchScore = config.getMatchPrecisionPoints(MatchPrecision.STREET)
 				- config.getMatchFault("", MatchElement.STREET_NAME, "spelledWrong").getPenalty()
-				- config.getMatchFault("",  MatchElement.CIVIC_NUMBER, "notInAnyBlock").getPenalty(),
-				config.getMatchPrecisionPoints(MatchPrecision.LOCALITY)
-						- config.getMatchFault("", MatchElement.STREET_NAME, "notMatched").getPenalty());
+				- config.getMatchFault("",  MatchElement.CIVIC_NUMBER, "notInAnyBlock").getPenalty();
+		double localityMatchScore = config.getMatchPrecisionPoints(MatchPrecision.LOCALITY)
+				- config.getMatchFault("", MatchElement.STREET_NAME, "notMatched").getPenalty();
+		assertTrue(streetMatchScore > localityMatchScore,
+				"A penalized street match should score above a locality match");
 		
 		// TODO: Put more rules here as they are identified
 	}
