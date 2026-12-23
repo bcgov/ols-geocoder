@@ -1,0 +1,149 @@
+name: Promote Geocoder to PROD
+
+on:
+  release:
+    types: [published]
+
+concurrency:
+  group: geocoder-prod-promotion
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  promote:
+    name: Open PROD GitOps promotion PR
+    runs-on: ubuntu-24.04
+    environment: prod
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Check out release commit and main history
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify release was built and deployed to TEST
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          git merge-base --is-ancestor "$RELEASE_SHA" origin/main || {
+            echo "::error::Release commit is not reachable from main."
+            exit 1
+          }
+
+          successful_runs=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/on-pr.yml/runs?head_sha=${RELEASE_SHA}&per_page=100" \
+            --jq '[.workflow_runs[] | select(.event == "push" and .conclusion == "success")] | length')
+          if [ "$successful_runs" -lt 1 ]; then
+            echo "::error::No successful main CI/CD run (including TEST rollout) was found for ${RELEASE_TAG} at ${RELEASE_SHA}."
+            exit 1
+          fi
+
+          echo "Release ${RELEASE_TAG} will promote the image built from ${RELEASE_SHA}." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create GitOps repository token
+        id: gitops-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.GITOPS_APP_ID }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+          owner: bcgov-c
+          repositories: tenant-gitops-fe3a7e
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Check out PROD GitOps repository
+        uses: actions/checkout@v7
+        with:
+          repository: bcgov-c/tenant-gitops-fe3a7e
+          ref: main
+          path: gitops
+          token: ${{ steps.gitops-token.outputs.token }}
+
+      - name: Update PROD image and open review PR
+        env:
+          GH_TOKEN: ${{ steps.gitops-token.outputs.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          IMAGE_TAG: sha-${{ github.sha }}
+          GITOPS_REPO: bcgov-c/tenant-gitops-fe3a7e
+        run: |
+          set -euo pipefail
+          branch_suffix=$(printf '%s' "$RELEASE_TAG" | tr -cs '[:alnum:]._-' '-')
+          branch="promote/geocoder-${branch_suffix}"
+          git -C gitops fetch origin main
+          if git -C gitops fetch origin "$branch" 2>/dev/null; then
+            git -C gitops checkout -B "$branch" FETCH_HEAD
+            git -C gitops merge --no-edit origin/main
+          else
+            git -C gitops checkout -b "$branch" origin/main
+          fi
+
+          IMAGE_REFERENCE="image-registry.openshift-image-registry.svc:5000/fe3a7e-tools/geocoder-sidecar:${IMAGE_TAG}" \
+            python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          values = Path("gitops/prod/values.yaml")
+          original = values.read_text()
+          lines = original.splitlines(keepends=True)
+          in_deployments = False
+          in_geocoder = False
+          changed = 0
+          updated = []
+
+          for line in lines:
+              if line.strip() == "deployments:":
+                  in_deployments = True
+              elif in_deployments and line and not line[0].isspace():
+                  in_deployments = False
+
+              if in_deployments and re.match(r"^\s*-\s+name:\s*geocoder-web\s*$", line):
+                  in_geocoder = True
+              elif in_geocoder and re.match(r"^\s*-\s+name:", line):
+                  in_geocoder = False
+
+              if in_geocoder and re.match(r"^\s+image:\s*", line):
+                  prefix = re.match(r"^(\s+image:\s*)", line).group(1)
+                  newline = "\n" if line.endswith("\n") else ""
+                  line = f"{prefix}{os.environ['IMAGE_REFERENCE']}{newline}"
+                  changed += 1
+              updated.append(line)
+
+          if changed != 1:
+              raise SystemExit(f"Expected one geocoder-web image in {values}; found {changed}.")
+          values.write_text("".join(updated))
+          PY
+
+          git -C gitops diff --check
+          if git -C gitops diff --quiet -- prod/values.yaml; then
+            echo "PROD already references ${IMAGE_TAG}; no GitOps PR is needed."
+            exit 0
+          fi
+
+          git -C gitops config user.name "geocoder-release[bot]"
+          git -C gitops config user.email "geocoder-release[bot]@users.noreply.github.com"
+          git -C gitops add prod/values.yaml
+          git -C gitops commit -m "deploy(geocoder): promote ${RELEASE_TAG} to prod"
+          git -C gitops push --set-upstream origin "$branch"
+
+          if gh pr view "$branch" --repo "$GITOPS_REPO" >/dev/null 2>&1; then
+            echo "Updated existing PROD promotion PR for ${RELEASE_TAG}."
+          else
+            gh pr create \
+              --repo "$GITOPS_REPO" \
+              --base main \
+              --head "$branch" \
+              --title "deploy(geocoder): promote ${RELEASE_TAG} to prod" \
+              --body "Promote the immutable Geocoder image built and deployed to TEST from commit ${GITHUB_SHA}. Review and merge to allow Argo CD to reconcile PROD."
+          fi
+
+          echo "Opened or updated the PROD GitOps promotion PR for ${RELEASE_TAG}." >> "$GITHUB_STEP_SUMMARY"

@@ -1,35 +1,52 @@
-name: Pull request checks
+name: Geocoder CI/CD
+
 on:
-  workflow_dispatch:
   pull_request:
-    branches:
-      - main
+    branches: [main]
     paths:
       - "**/src/**"
       - "**/pom.xml"
-permissions:
-  contents: read
+      - ".github/workflows/**"
+      - ".github/actions/**"
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: geocoder-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
 
 env:
   JAVA_VERSION: "17"
   JAVA_VERSION_SONAR: "21"
 
 jobs:
-  quality_profile:
+  fork-gate:
+    name: Fork gate
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Reject fork PRs from privileged deployment workflow
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "This workflow needs private Maven and OpenShift credentials; fork PRs must be reviewed and re-opened from an in-repository branch."
+          exit 1
+
+  quality:
     name: Compile, test, and analyze
-    runs-on: ubuntu-latest
-
-    # GitHub does not provide repository secrets to workflows from forks.
-    # Skip this private-dependency job for fork-originated pull requests.
-    if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.head.repo.full_name == github.repository
-
+    needs: [fork-gate]
+    if: needs.fork-gate.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      checks: write
     steps:
       - name: Check out source
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up JDK ${{ env.JAVA_VERSION }}
         uses: actions/setup-java@v6
@@ -38,8 +55,7 @@ jobs:
           java-version: ${{ env.JAVA_VERSION }}
           cache: maven
 
-      # This must run after setup-java because setup-java can create
-      # or replace ~/.m2/settings.xml.
+      # setup-java may create ~/.m2/settings.xml, so configure private LOC access afterward.
       - name: Configure LOC Maven access
         uses: bcgov/ols-util/.github/actions/setup-loc-maven@5fb17c36c02189b703f41d6b287a6561aee47b6e
         with:
@@ -61,16 +77,168 @@ jobs:
         with:
           path: ~/.sonar/cache
           key: ${{ runner.os }}-sonar
-          restore-keys: |
-            ${{ runner.os }}-sonar
+          restore-keys: ${{ runner.os }}-sonar
 
       - name: Run Sonar analysis
-        run: >
-          mvn --batch-mode
-          org.sonarsource.scanner.maven:sonar-maven-plugin:5.7.0.6970:sonar
-          -Dsonar.host.url="${{ vars.SONAR_HOST_URL }}"
-          -Dsonar.organization="${{ vars.SONAR_ORG }}"
-          -Dsonar.projectKey="${{ vars.SONAR_PROJECT_KEY }}"
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           GITHUB_TOKEN: ${{ github.token }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+          SONAR_ORG: ${{ vars.SONAR_ORG }}
+          SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
+        run: >-
+          mvn --batch-mode
+          org.sonarsource.scanner.maven:sonar-maven-plugin:5.7.0.6970:sonar
+          -Dsonar.host.url="${SONAR_HOST_URL}"
+          -Dsonar.organization="${SONAR_ORG}"
+          -Dsonar.projectKey="${SONAR_PROJECT_KEY}"
+
+  build-image:
+    name: Build immutable image
+    needs: [quality]
+    if: needs.quality.result == 'success'
+    runs-on: ubuntu-24.04
+    environment: tools
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    outputs:
+      image_tag: ${{ steps.image.outputs.tag }}
+    concurrency:
+      group: geocoder-tekton-build
+      cancel-in-progress: false
+    steps:
+      - name: Set immutable image tag
+        id: image
+        env:
+          SOURCE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$SOURCE_REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Expected a full Git commit SHA."
+            exit 1
+          fi
+          echo "tag=sha-${SOURCE_REVISION}" >> "$GITHUB_OUTPUT"
+
+      # Start the existing in-cluster Tekton pipeline explicitly; GitHub does not invoke a webhook.
+      - name: Run OpenShift Tekton build pipeline
+        uses: bcgov/action-oc-runner@09ecfc6141203585ee5fe055a2c6e02b33831971 # v1.7.1
+        env:
+          SOURCE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+          IMAGE_TAG: ${{ steps.image.outputs.tag }}
+          RUN_NAME: geocoder-build-${{ github.run_id }}-${{ github.run_attempt }}
+          TARGET_NAMESPACE: ${{ vars.OC_NAMESPACE }}
+        with:
+          oc_namespace: ${{ vars.OC_NAMESPACE }}
+          oc_server: ${{ vars.OC_SERVER }}
+          oc_token: ${{ secrets.OC_TOKEN }}
+          commands: |
+            set -euo pipefail
+            cat <<EOF | oc create -f -
+            apiVersion: tekton.dev/v1
+            kind: PipelineRun
+            metadata:
+              name: ${RUN_NAME}
+              namespace: ${TARGET_NAMESPACE}
+            spec:
+              pipelineRef:
+                name: ols-geocoder-deploy
+              params:
+                - name: git-url
+                  value: https://github.com/bcgov/ols-geocoder
+                - name: git-tag
+                  value: ${SOURCE_REVISION}
+                - name: target-environment
+                  value: ${IMAGE_TAG}
+                - name: geocoder-url
+                  value: ""
+              workspaces:
+                - name: shared-workspace
+                  volumeClaimTemplate:
+                    spec:
+                      accessModes: [ReadWriteOnce]
+                      resources:
+                        requests:
+                          storage: 3Gi
+                - name: temp-workspace
+                  emptyDir: {}
+                - name: temp
+                  emptyDir: {}
+            EOF
+            if ! oc wait --for=condition=Succeeded "pipelinerun/${RUN_NAME}" --timeout=60m; then
+              oc describe "pipelinerun/${RUN_NAME}" || true
+              exit 1
+            fi
+
+  deploy-dev:
+    name: Deploy DEV preview
+    needs: [build-image]
+    if: github.event_name == 'pull_request' && needs.build-image.result == 'success'
+    runs-on: ubuntu-24.04
+    environment: dev
+    timeout-minutes: 20
+    concurrency:
+      group: geocoder-dev-deployment
+      cancel-in-progress: false
+    permissions: {}
+    steps:
+      - name: Point DEV at this commit's image
+        uses: bcgov/action-oc-runner@09ecfc6141203585ee5fe055a2c6e02b33831971 # v1.7.1
+        env:
+          TARGET_NAMESPACE: ${{ vars.OC_NAMESPACE }}
+          IMAGE_TAG: ${{ needs.build-image.outputs.image_tag }}
+        with:
+          oc_namespace: ${{ vars.OC_NAMESPACE }}
+          oc_server: ${{ vars.OC_SERVER }}
+          oc_token: ${{ secrets.OC_TOKEN }}
+          commands: |
+            set -euo pipefail
+            image="image-registry.openshift-image-registry.svc:5000/fe3a7e-tools/geocoder-sidecar:${IMAGE_TAG}"
+            oc set image deployment/geocoder-web geocoder-web="${image}" -n "${TARGET_NAMESPACE}"
+            oc rollout status deployment/geocoder-web -n "${TARGET_NAMESPACE}" --timeout=10m
+
+  deploy-test:
+    name: Deploy TEST for UAT
+    needs: [build-image]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.build-image.result == 'success'
+    runs-on: ubuntu-24.04
+    environment: test
+    timeout-minutes: 20
+    concurrency:
+      group: geocoder-test-deployment
+      cancel-in-progress: false
+    permissions: {}
+    steps:
+      - name: Point TEST at this commit's image
+        uses: bcgov/action-oc-runner@09ecfc6141203585ee5fe055a2c6e02b33831971 # v1.7.1
+        env:
+          TARGET_NAMESPACE: ${{ vars.OC_NAMESPACE }}
+          IMAGE_TAG: ${{ needs.build-image.outputs.image_tag }}
+        with:
+          oc_namespace: ${{ vars.OC_NAMESPACE }}
+          oc_server: ${{ vars.OC_SERVER }}
+          oc_token: ${{ secrets.OC_TOKEN }}
+          commands: |
+            set -euo pipefail
+            image="image-registry.openshift-image-registry.svc:5000/fe3a7e-tools/geocoder-sidecar:${IMAGE_TAG}"
+            oc set image deployment/geocoder-web geocoder-web="${image}" -n "${TARGET_NAMESPACE}"
+            oc rollout status deployment/geocoder-web -n "${TARGET_NAMESPACE}" --timeout=10m
+
+  results:
+    name: CI/CD Results
+    needs: [fork-gate, quality, build-image, deploy-dev, deploy-test]
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Report upstream job outcomes
+        env:
+          JOBS: ${{ toJSON(needs) }}
+        run: echo "$JOBS"
+
+      - name: Fail if a required job failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
+
+      - name: Success
+        run: echo "CI/CD checks passed; environment-specific deployment jobs may be skipped by design."
