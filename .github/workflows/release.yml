@@ -20,34 +20,81 @@ jobs:
       actions: read
       contents: read
     steps:
-      - name: Check out release commit and main history
+      - name: Check out release commit
         uses: actions/checkout@v7
         with:
           ref: ${{ github.event.release.tag_name }}
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
 
       - name: Verify release was built and deployed to TEST
+        id: tested-run
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-          RELEASE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          git fetch origin main
-          git merge-base --is-ancestor "$RELEASE_SHA" origin/main || {
-            echo "::error::Release commit is not reachable from main."
-            exit 1
-          }
+          RELEASE_SHA=$(git rev-parse 'HEAD^{commit}')
 
-          successful_runs=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/on-pr.yml/runs?head_sha=${RELEASE_SHA}&per_page=100" \
-            --jq '[.workflow_runs[] | select(.event == "push" and .conclusion == "success")] | length')
-          if [ "$successful_runs" -lt 1 ]; then
+          run=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/on-pr.yml/runs?head_sha=${RELEASE_SHA}&per_page=100" \
+            --jq '[.workflow_runs[] | select(.event == "push" and .head_branch == "main" and .conclusion == "success")] | first | if . then "\(.id) \(.run_attempt)" else "" end')
+          if [ -z "$run" ]; then
             echo "::error::No successful main CI/CD run (including TEST rollout) was found for ${RELEASE_TAG} at ${RELEASE_SHA}."
             exit 1
           fi
+          read -r run_id attempt <<< "$run"
+          [[ "$run_id" =~ ^[0-9]+$ && "$attempt" =~ ^[0-9]+$ ]] || { echo '::error::Invalid TEST run metadata'; exit 1; }
+          successful_test=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?filter=latest&per_page=100" \
+            --jq '[.jobs[] | select(.name == "Deploy TEST for UAT" and .conclusion == "success")] | length')
+          [[ "$successful_test" == 1 ]] || { echo '::error::TEST deployment job did not succeed'; exit 1; }
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "attempt=$attempt" >> "$GITHUB_OUTPUT"
+          echo "source_sha=$RELEASE_SHA" >> "$GITHUB_OUTPUT"
 
-          echo "Release ${RELEASE_TAG} will promote the image built from ${RELEASE_SHA}." >> "$GITHUB_STEP_SUMMARY"
+      - name: Select successful TEST deployment artifact
+        id: evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TEST_RUN_ID: ${{ steps.tested-run.outputs.run_id }}
+          CURRENT_ATTEMPT: ${{ steps.tested-run.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          job=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${TEST_RUN_ID}/jobs?filter=latest&per_page=100" \
+            --jq '[.jobs[] | select(.name == "Deploy TEST for UAT" and .conclusion == "success") | .id] | if length == 1 then .[0] else empty end')
+          [[ "$job" =~ ^[0-9]+$ ]] || { echo '::error::Could not identify successful TEST deployment job'; exit 1; }
+          for (( attempt=CURRENT_ATTEMPT; attempt>=1; attempt-- )); do
+            jobs=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${TEST_RUN_ID}/attempts/${attempt}/jobs?per_page=100")
+            if jq -e --argjson id "$job" '.jobs[] | select(.id == $id and .name == "Deploy TEST for UAT" and .conclusion == "success")' <<< "$jobs" > /dev/null; then
+              echo "name=geocoder-tested-image-${TEST_RUN_ID}-${attempt}" >> "$GITHUB_OUTPUT"
+              echo "attempt=$attempt" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo '::error::Could not associate the successful TEST deployment with a run attempt.'
+          exit 1
+
+      - name: Download TEST deployment evidence
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ steps.evidence.outputs.name }}
+          path: ${{ runner.temp }}/geocoder-tested-image
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.tested-run.outputs.run_id }}
+
+      - name: Validate tested image digest
+        id: image
+        env:
+          SOURCE_SHA: ${{ steps.tested-run.outputs.source_sha }}
+          TEST_RUN_ID: ${{ steps.tested-run.outputs.run_id }}
+          TEST_RUN_ATTEMPT: ${{ steps.evidence.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/geocoder-tested-image/geocoder-tested-image.json"
+          digest=$(jq -er --arg commit "$SOURCE_SHA" --arg run "$TEST_RUN_ID" --arg attempt "$TEST_RUN_ATTEMPT" \
+            'select(.commit == $commit and .run_id == $run and .run_attempt == $attempt) | .digest' "$evidence")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo '::error::Invalid or missing tested image digest'; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Promoting tested commit ${SOURCE_SHA}, run ${TEST_RUN_ID}, image ${digest}." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Create GitOps repository token
         id: gitops-token
@@ -72,7 +119,8 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.gitops-token.outputs.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-          IMAGE_TAG: sha-${{ github.sha }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+          SOURCE_SHA: ${{ steps.tested-run.outputs.source_sha }}
           GITOPS_REPO: bcgov-c/tenant-gitops-fe3a7e
         run: |
           set -euo pipefail
@@ -86,7 +134,7 @@ jobs:
             git -C gitops checkout -b "$branch" origin/main
           fi
 
-          IMAGE_REFERENCE="image-registry.openshift-image-registry.svc:5000/fe3a7e-tools/geocoder-sidecar:${IMAGE_TAG}" \
+          IMAGE_REFERENCE="image-registry.openshift-image-registry.svc:5000/fe3a7e-tools/geocoder-sidecar@${IMAGE_DIGEST}" \
             python3 - <<'PY'
           import os
           import re
@@ -124,15 +172,17 @@ jobs:
           PY
 
           git -C gitops diff --check
-          if git -C gitops diff --quiet -- prod/values.yaml; then
-            echo "PROD already references ${IMAGE_TAG}; no GitOps PR is needed."
+          if git -C gitops diff --quiet origin/main -- prod/values.yaml; then
+            echo "PROD already references ${IMAGE_DIGEST}; no GitOps PR is needed."
             exit 0
           fi
 
           git -C gitops config user.name "geocoder-release[bot]"
           git -C gitops config user.email "geocoder-release[bot]@users.noreply.github.com"
           git -C gitops add prod/values.yaml
-          git -C gitops commit -m "deploy(geocoder): promote ${RELEASE_TAG} to prod"
+          if ! git -C gitops diff --cached --quiet; then
+            git -C gitops commit -m "deploy(geocoder): promote ${RELEASE_TAG} to prod"
+          fi
           git -C gitops push --set-upstream origin "$branch"
 
           if gh pr view "$branch" --repo "$GITOPS_REPO" >/dev/null 2>&1; then
@@ -143,7 +193,7 @@ jobs:
               --base main \
               --head "$branch" \
               --title "deploy(geocoder): promote ${RELEASE_TAG} to prod" \
-              --body "Promote the immutable Geocoder image built and deployed to TEST from commit ${GITHUB_SHA}. Review and merge to allow Argo CD to reconcile PROD."
+              --body "Promote Geocoder image ${IMAGE_DIGEST}, built and deployed to TEST from commit ${SOURCE_SHA}. Review and merge to allow Argo CD to reconcile PROD."
           fi
 
           echo "Opened or updated the PROD GitOps promotion PR for ${RELEASE_TAG}." >> "$GITHUB_STEP_SUMMARY"

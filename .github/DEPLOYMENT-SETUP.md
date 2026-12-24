@@ -3,7 +3,7 @@
 The GitHub workflow owns PR previews in DEV and main-branch deployments in TEST.
 The existing Tekton Pipeline in the `fe3a7e-tools` namespace builds and publishes
 the image; GitHub Actions creates a `PipelineRun` explicitly and updates the
-target Deployment to the resulting immutable `sha-<commit>` image. PROD remains
+target Deployment to the resulting immutable image digest. PROD remains
 Argo CD-managed: a published release opens a review PR changing only
 `prod/values.yaml`; merging that PR is what permits Argo CD to reconcile PROD.
 
@@ -13,16 +13,18 @@ or test one PR at a time.
 
 ## Before enabling the workflows
 
-1. Remove the Geocoder Argo CD applications for DEV and TEST so Argo CD no longer
-   reconciles the same `geocoder-web` Deployments that GitHub Actions updates.
-   **Use a non-cascading/orphaning application deletion, or otherwise preserve
-   the OpenShift resources:** this workflow only updates an existing Deployment
-   and does not recreate the full Helm release. Verify `deployment/geocoder-web`
-   remains before enabling Actions. Keep chart values for reference/rollback and
-   leave PROD Argo CD ownership enabled.
-2. Ensure the existing `ols-geocoder-deploy` Tekton Pipeline and its BuildConfig
-   are installed in `fe3a7e-tools`. The pipeline task must accept the workflow's
-   full source commit SHA and unique `sha-<commit>` output image tag.
+1. Stop Argo CD from reconciling the DEV and TEST `geocoder-web` Deployments.
+   Disabling auto-sync prevents automatic reconciliation, but a manual sync can
+   still revert the Actions-managed image to the chart value. If removing Argo
+   applications, use non-cascading/orphaning deletion to preserve the workloads.
+   Verify `deployment/geocoder-web` remains, retain the chart values for
+   reference/rollback, and leave PROD Argo CD ownership enabled.
+2. Commit and push the updated tools chart to the GitOps repository, then sync
+   the **tools** Argo CD application and verify the updated Pipeline and Tasks
+   are active before enabling this workflow. The chart adds a PipelineRun result
+   for the exact build digest and uses a unique tag to retain each build. It also
+   requires the new Artifactory Secret described below. Keep DEV/TEST auto-sync
+   disabled; syncing tools does not require syncing DEV or TEST.
 3. Confirm the `geocoder-sidecar` ImageStream in `fe3a7e-tools` is pullable from
    DEV, TEST, and PROD. Keep the existing namespace image-puller grants.
 4. In the `fe3a7e-tools` namespace, create a Secret named
@@ -60,14 +62,21 @@ OpenShift API endpoint.
 ## Promotion and checks
 
 - Configure `CI/CD Results` as the required status check on `main`.
-- A PR must pass Maven/Sonar checks, build a unique image, and roll it out to DEV.
+- A PR must pass Maven/Sonar checks, build an image, and roll its digest out to DEV.
 - A push to `main` must pass the same quality job, build the merged commit, and
-  roll the exact `sha-<commit>` image out to TEST. Wait for this workflow to
-  succeed and complete UAT before publishing the GitHub release for that commit.
-- Release publication verifies the commit is on `main` and has a successful
-  main CI/CD run, then opens/updates a GitOps PR pointing PROD at that same
-  immutable image tag. Review and merge the GitOps PR; Argo CD performs PROD
-  reconciliation. The release workflow does not connect to the PROD cluster.
+   roll the build digest out to TEST. The TEST job records the deployed digest in
+   a GitHub Actions artifact retained for up to 90 days. Wait for this workflow
+   to succeed and complete UAT before publishing a release for that commit.
+- Release publication requires a successful `main` push CI/CD run for the
+   release commit with a successful TEST deployment. It retrieves that run's
+   evidence and opens/updates a GitOps PR pointing PROD at the recorded digest.
+   Review and merge the GitOps PR; Argo CD performs PROD reconciliation. The
+   release workflow does not connect to the PROD cluster. Evidence from older
+   tag-only runs and expired/deleted artifacts cannot be promoted this way;
+   build and validate a new candidate first. Retain the corresponding image in
+   the registry for at least as long as it can be deployed or rolled back.
+- Successful rollout is not UAT approval; release publication and GitOps PR
+   review must include the team's separate UAT approval process.
 - Fork PRs fail the fork gate because the workflow requires private Maven and
   OpenShift credentials. Review fork changes and re-open them from a trusted
   in-repository branch before running the privileged pipeline.
