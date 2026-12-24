@@ -100,25 +100,24 @@ public class ParcelController {
 		long startNanos = System.nanoTime();
 		for(String rawPid : pids.split(",")) {
 			String pid = rawPid.trim();
-			SiteAddress address = null;
 			if(!pid.matches("\\d{9}")) {
-				address = new SiteAddress();
+				SiteAddress address = new SiteAddress();
 				address.setPid(pid);
 				address.setError("Invalid PID: " + pid
 						+ ". A PID must contain exactly 9 digits.");
 				addresses.add(address);
 				continue;
 			}
-			if(datastore != null) {
-				address = datastore.getSiteByPid(pid,
-						params.getLocationDescriptor(), params.getSetBack());
-			}
-			if(address == null) {
-				address = new SiteAddress();
+			List<SiteAddress> matches = datastore == null ? null : datastore.getSitesByPid(pid,
+					params.getLocationDescriptor(), params.getSetBack());
+			if(matches == null || matches.isEmpty()) {
+				SiteAddress address = new SiteAddress();
 				address.setPid(pid);
 				address.setError("No civic address was found for PID: " + pid);
+				addresses.add(address);
+			} else {
+				addresses.addAll(matches);
 			}
-			addresses.add(address);
 		}
 		OlsResponse response = new OlsResponse(addresses.toArray(new SiteAddress[addresses.size()]));
 		response.setParams(params);

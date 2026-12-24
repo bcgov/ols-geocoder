@@ -16,7 +16,9 @@
 package ca.bc.gov.ols.geocoder.data.indexing;
 
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import ca.bc.gov.ols.util.StopWatch;
 import org.junit.jupiter.api.Tag;
@@ -137,6 +139,7 @@ public class NameLookupTrieTest {
 	@Test
 	@Tag("Prod")
 	private void compareResults(List<Object> actualResults, String[] expectedResults) {
+		Set<String> actualValues = new HashSet<String>();
 		for(String e : expectedResults) {
 			boolean found = false;
 			for(Object result : actualResults) {
@@ -146,6 +149,7 @@ public class NameLookupTrieTest {
 				} else {
 					str = result.toString();
 				}
+				actualValues.add(str);
 				if(str.equals(e)) {
 					found = true;
 					break;
@@ -153,12 +157,9 @@ public class NameLookupTrieTest {
 			}
 			assertTrue(found);
 		}
-		// TODO: This is no longer always true since we added misspellings, 
-		// because previously the strings were returned as a set, preventing duplicates
-		// now it is possible for duplicate strings to be added through different interpretations
-		// of the errors - eg. a transposition could be just two errors in a row
-		// the amount of different interpretations grows with the number of allowed errors
-		assertEquals(expectedResults.length, actualResults.size());
+		Set<String> expectedValues = new HashSet<String>(Arrays.asList(expectedResults));
+		assertEquals(expectedValues, actualValues,
+				"Trie results should contain exactly the expected unique values");
 	}
 
 }
