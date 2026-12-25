@@ -94,7 +94,7 @@ jobs:
           -Dsonar.projectKey="${SONAR_PROJECT_KEY}"
 
   build-image:
-    name: Build immutable image
+    name: Build image and capture digest
     needs: [quality]
     if: needs.quality.result == 'success'
     runs-on: ubuntu-24.04
@@ -103,12 +103,13 @@ jobs:
     permissions:
       contents: read
     outputs:
-      image_tag: ${{ steps.image.outputs.tag }}
+      image_digest: ${{ steps.build.outputs.commands }}
+      source_sha: ${{ steps.image.outputs.source_sha }}
     concurrency:
       group: geocoder-tekton-build
       cancel-in-progress: false
     steps:
-      - name: Set immutable image tag
+      - name: Set per-run image retention tag
         id: image
         env:
           SOURCE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -118,16 +119,19 @@ jobs:
             echo "::error::Expected a full Git commit SHA."
             exit 1
           fi
-          echo "tag=sha-${SOURCE_REVISION}" >> "$GITHUB_OUTPUT"
+          echo "tag=sha-${SOURCE_REVISION}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+          echo "source_sha=${SOURCE_REVISION}" >> "$GITHUB_OUTPUT"
 
       # Start the existing in-cluster Tekton pipeline explicitly; GitHub does not invoke a webhook.
       - name: Run OpenShift Tekton build pipeline
+        id: build
         uses: bcgov/action-oc-runner@09ecfc6141203585ee5fe055a2c6e02b33831971 # v1.7.1
         env:
           SOURCE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
           IMAGE_TAG: ${{ steps.image.outputs.tag }}
           RUN_NAME: geocoder-build-${{ github.run_id }}-${{ github.run_attempt }}
           TARGET_NAMESPACE: ${{ vars.OC_NAMESPACE }}
+          REFSPEC: ${{ github.event_name == 'pull_request' && format('+refs/pull/{0}/head:refs/remotes/origin/pr/{0}', github.event.pull_request.number) || '' }}
         with:
           oc_namespace: ${{ vars.OC_NAMESPACE }}
           oc_server: ${{ vars.OC_SERVER }}
@@ -148,6 +152,8 @@ jobs:
                   value: https://github.com/bcgov/ols-geocoder
                 - name: git-tag
                   value: ${SOURCE_REVISION}
+                - name: git-refspec
+                  value: "${REFSPEC}"
                 - name: target-environment
                   value: ${IMAGE_TAG}
                 - name: geocoder-url
@@ -169,6 +175,12 @@ jobs:
               oc describe "pipelinerun/${RUN_NAME}" || true
               exit 1
             fi
+            digest=$(oc get "pipelinerun/${RUN_NAME}" -o json | jq -r '[.status.results[]? | select(.name == "image-digest") | .value] | if length == 1 then .[0] else empty end')
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo '::error::PipelineRun did not produce a valid image-digest result. Check that the updated tools chart is deployed.'
+              exit 1
+            fi
+            echo "commands=${digest}" >> "$GITHUB_OUTPUT"
 
   deploy-dev:
     name: Deploy DEV preview
@@ -182,19 +194,22 @@ jobs:
       cancel-in-progress: false
     permissions: {}
     steps:
-      - name: Point DEV at this commit's image
+      - name: Point DEV at this build's image digest
         uses: bcgov/action-oc-runner@09ecfc6141203585ee5fe055a2c6e02b33831971 # v1.7.1
         env:
           TARGET_NAMESPACE: ${{ vars.OC_NAMESPACE }}
-          IMAGE_TAG: ${{ needs.build-image.outputs.image_tag }}
+          IMAGE_DIGEST: ${{ needs.build-image.outputs.image_digest }}
+          SOURCE_SHA: ${{ needs.build-image.outputs.source_sha }}
         with:
           oc_namespace: ${{ vars.OC_NAMESPACE }}
           oc_server: ${{ vars.OC_SERVER }}
           oc_token: ${{ secrets.OC_TOKEN }}
           commands: |
             set -euo pipefail
-            image="image-registry.openshift-image-registry.svc:5000/fe3a7e-tools/geocoder-sidecar:${IMAGE_TAG}"
+            [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo '::error::Invalid build digest'; exit 1; }
+            image="image-registry.openshift-image-registry.svc:5000/fe3a7e-tools/geocoder-sidecar@${IMAGE_DIGEST}"
             oc set image deployment/geocoder-web geocoder-web="${image}" -n "${TARGET_NAMESPACE}"
+            oc annotate deployment/geocoder-web -n "${TARGET_NAMESPACE}" "geocoder.bc.gov/source-sha=${SOURCE_SHA}" --overwrite
             oc rollout status deployment/geocoder-web -n "${TARGET_NAMESPACE}" --timeout=10m
 
   deploy-test:
@@ -209,20 +224,44 @@ jobs:
       cancel-in-progress: false
     permissions: {}
     steps:
-      - name: Point TEST at this commit's image
+      - name: Point TEST at this build's image digest
         uses: bcgov/action-oc-runner@09ecfc6141203585ee5fe055a2c6e02b33831971 # v1.7.1
         env:
           TARGET_NAMESPACE: ${{ vars.OC_NAMESPACE }}
-          IMAGE_TAG: ${{ needs.build-image.outputs.image_tag }}
+          IMAGE_DIGEST: ${{ needs.build-image.outputs.image_digest }}
+          SOURCE_SHA: ${{ needs.build-image.outputs.source_sha }}
         with:
           oc_namespace: ${{ vars.OC_NAMESPACE }}
           oc_server: ${{ vars.OC_SERVER }}
           oc_token: ${{ secrets.OC_TOKEN }}
           commands: |
             set -euo pipefail
-            image="image-registry.openshift-image-registry.svc:5000/fe3a7e-tools/geocoder-sidecar:${IMAGE_TAG}"
+            [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo '::error::Invalid build digest'; exit 1; }
+            image="image-registry.openshift-image-registry.svc:5000/fe3a7e-tools/geocoder-sidecar@${IMAGE_DIGEST}"
             oc set image deployment/geocoder-web geocoder-web="${image}" -n "${TARGET_NAMESPACE}"
+            oc annotate deployment/geocoder-web -n "${TARGET_NAMESPACE}" "geocoder.bc.gov/source-sha=${SOURCE_SHA}" --overwrite
             oc rollout status deployment/geocoder-web -n "${TARGET_NAMESPACE}" --timeout=10m
+            deployed=$(oc get deployment/geocoder-web -n "${TARGET_NAMESPACE}" -o json | jq -r '.spec.template.spec.containers[] | select(.name == "geocoder-web") | .image')
+            [[ "$deployed" == "$image" ]] || { echo '::error::TEST no longer references the expected digest'; exit 1; }
+
+      - name: Record successfully deployed TEST digest
+        env:
+          IMAGE_DIGEST: ${{ needs.build-image.outputs.image_digest }}
+          SOURCE_REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo '::error::Invalid build digest'; exit 1; }
+          jq -n --arg digest "$IMAGE_DIGEST" --arg commit "$SOURCE_REVISION" \
+            --arg run_id "$GITHUB_RUN_ID" --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
+            '{digest: $digest, commit: $commit, run_id: $run_id, run_attempt: $run_attempt}' > "$RUNNER_TEMP/geocoder-tested-image.json"
+
+      - name: Preserve TEST deployment evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: geocoder-tested-image-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/geocoder-tested-image.json
+          if-no-files-found: error
+          retention-days: 90
 
   results:
     name: CI/CD Results
